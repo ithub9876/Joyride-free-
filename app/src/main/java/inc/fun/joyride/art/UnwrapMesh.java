@@ -59,7 +59,66 @@ final class UnwrapMesh {
         }
     }
 
+    private static volatile java.util.concurrent.FutureTask<UnwrapMesh> cursorFuture;
+    private static volatile java.util.concurrent.FutureTask<UnwrapMesh> pouchBodyFuture;
+    private static volatile java.util.concurrent.FutureTask<UnwrapMesh> pouchStripFuture;
+
+    static void warmUpAsync() {
+        ensureCursorFuture();
+        ensurePouchFuture(false);
+        ensurePouchFuture(true);
+    }
+
+    private static java.util.concurrent.FutureTask<UnwrapMesh> startTask(java.util.concurrent.Callable<UnwrapMesh> task) {
+        java.util.concurrent.FutureTask<UnwrapMesh> ft = new java.util.concurrent.FutureTask<>(task);
+        Thread t = new Thread(ft, "joyride-mesh-prep");
+        t.setDaemon(true);
+        t.start();
+        return ft;
+    }
+
+    private static java.util.concurrent.FutureTask<UnwrapMesh> ensureCursorFuture() {
+        java.util.concurrent.FutureTask<UnwrapMesh> f = cursorFuture;
+        if (f == null) {
+            synchronized (UnwrapMesh.class) {
+                f = cursorFuture;
+                if (f == null) {
+                    f = startTask(UnwrapMesh::makeCursor);
+                    cursorFuture = f;
+                }
+            }
+        }
+        return f;
+    }
+
+    private static java.util.concurrent.FutureTask<UnwrapMesh> ensurePouchFuture(boolean strip) {
+        java.util.concurrent.FutureTask<UnwrapMesh> f = strip ? pouchStripFuture : pouchBodyFuture;
+        if (f == null) {
+            synchronized (UnwrapMesh.class) {
+                f = strip ? pouchStripFuture : pouchBodyFuture;
+                if (f == null) {
+                    f = startTask(() -> buildPouch(strip));
+                    if (strip) pouchStripFuture = f;
+                    else pouchBodyFuture = f;
+                }
+            }
+        }
+        return f;
+    }
+
+    private static UnwrapMesh await(java.util.concurrent.FutureTask<UnwrapMesh> future) {
+        try {
+            return future.get();
+        } catch (Exception e) {
+            throw new IllegalStateException("Mesh build failed", e);
+        }
+    }
+
     static UnwrapMesh pouch(boolean strip) {
+        return await(ensurePouchFuture(strip));
+    }
+
+    private static UnwrapMesh buildPouch(boolean strip) {
         int w = 144, h = strip ? 18 : 128;
         UnwrapMesh mesh = new UnwrapMesh(w, h, 2);
         for (int s = 0; s < 2; s++) {
@@ -181,8 +240,7 @@ final class UnwrapMesh {
         return u * u * u * p[axis] + 3 * u * u * t * p[axis + 2] + 3 * u * t * t * p[axis + 4] + t * t * t * p[axis + 6];
     }
 
-    private static final UnwrapMesh CURSOR = makeCursor();
-    static UnwrapMesh cursor() { return CURSOR; }
+    static UnwrapMesh cursor() { return await(ensureCursorFuture()); }
 
     private static UnwrapMesh makeCursor() {
         UnwrapMesh mesh = new UnwrapMesh(LONGITUDE, LATITUDE, 3);
@@ -209,9 +267,9 @@ final class UnwrapMesh {
 
     static float support(float[] rotation, float squash, float taper) {
         float low = 0;
+        float[] v = cursor().vertices;
         for (int j = 0; j <= LATITUDE; j += 2) for (int i = 0; i < LONGITUDE; i += 4) {
             int p = (j * (LONGITUDE + 1) + i) * STRIDE;
-            float[] v = CURSOR.vertices;
             low = max(low, -rotation[1] * v[p] - rotation[4] * v[p + 1] - rotation[7] * v[p + 2]);
         }
         return low * squash / (1 - low * taper);

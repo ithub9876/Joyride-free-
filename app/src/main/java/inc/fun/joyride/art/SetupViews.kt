@@ -93,6 +93,10 @@ private fun Context.pill(words: String, primary: Boolean = true, tap: () -> Unit
 private fun Context.supportsArt() =
     getSystemService(ActivityManager::class.java)!!.deviceConfigurationInfo.reqGlEsVersion >= 0x30000
 
+internal fun warmUpSetupArt() {
+    UnwrapMesh.warmUpAsync()
+}
+
 private fun Context.still() = ImageView(this).apply {
     setImageResource(R.drawable.cursor)
     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO

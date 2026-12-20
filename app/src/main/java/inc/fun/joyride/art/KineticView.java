@@ -20,6 +20,7 @@ abstract class KineticView extends GLSurfaceView {
     KineticView(Context context) {
         super(context);
         setEGLContextClientVersion(3);
+        setPreserveEGLContextOnPause(true);
     }
 
     boolean needsFrames() { return true; }

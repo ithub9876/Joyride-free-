@@ -76,8 +76,10 @@ class MainActivity : ComponentActivity() {
     private var pendingTask: String? = null
     private var popup: PopupMenu? = null
     private var dialog: AlertDialog? = null
+    private var glPaused = false
 
     override fun onCreate(state: Bundle?) {
+        inc.`fun`.joyride.art.warmUpSetupArt()
         super.onCreate(state)
         container = ScrollView(this).apply {
             isFillViewport = true
@@ -531,6 +533,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (glPaused) {
+            glPaused = false
+            forEachGlView(pages) { it.onResume() }
+        }
         visible.value = this
         refresh()
         if (widgetStart) {
@@ -547,7 +553,21 @@ class MainActivity : ComponentActivity() {
         popup?.dismiss()
         offerWidget = false
         visible.compareAndSet(this, null)
+        if (!glPaused) {
+            glPaused = true
+            forEachGlView(pages) { it.onPause() }
+        }
         super.onPause()
+    }
+
+    private fun forEachGlView(view: View, action: (android.opengl.GLSurfaceView) -> Unit) {
+        if (view is android.opengl.GLSurfaceView) {
+            action(view)
+        } else if (view is android.view.ViewGroup) {
+            for (i in 0 until view.childCount) {
+                forEachGlView(view.getChildAt(i), action)
+            }
+        }
     }
 
     override fun onDestroy() {

@@ -28,6 +28,8 @@ class AndroidKeyStoreStorage(context: Context) : KeyStorage {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val lock = Any()
+    private val memoryCache = HashMap<String, String>()
+    private var cachedSecretKey: SecretKey? = null
 
     override fun putSecret(alias: String, secret: String) {
         val trimmed = secret.trim()
@@ -45,14 +47,16 @@ class AndroidKeyStoreStorage(context: Context) : KeyStorage {
                 .put(iv)
                 .put(encrypted)
                 .array()
+            memoryCache[alias] = trimmed
             prefs.edit().putString(alias, Base64.encodeToString(packed, Base64.NO_WRAP)).apply()
         }
     }
 
     override fun getSecret(alias: String): String? {
-        val encoded = prefs.getString(alias, null) ?: return null
-        return synchronized(lock) {
-            runCatching {
+        synchronized(lock) {
+            memoryCache[alias]?.let { return it }
+            val encoded = prefs.getString(alias, null) ?: return null
+            return runCatching {
                 val packed = Base64.decode(encoded, Base64.NO_WRAP)
                 val buffer = ByteBuffer.wrap(packed)
                 val ivLength = buffer.int
@@ -67,7 +71,9 @@ class AndroidKeyStoreStorage(context: Context) : KeyStorage {
                 val key = existingKey() ?: return null
                 val cipher = Cipher.getInstance(TRANSFORMATION)
                 cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-                String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+                val plaintext = String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+                memoryCache[alias] = plaintext
+                plaintext
             }.getOrElse {
                 removeSecret(alias)
                 null
@@ -77,19 +83,24 @@ class AndroidKeyStoreStorage(context: Context) : KeyStorage {
 
     override fun removeSecret(alias: String) {
         synchronized(lock) {
+            memoryCache.remove(alias)
             prefs.edit().remove(alias).apply()
         }
     }
 
     override fun clearAll() {
         synchronized(lock) {
+            memoryCache.clear()
             prefs.edit().clear().apply()
         }
     }
 
     private fun existingKey(): SecretKey? {
+        cachedSecretKey?.let { return it }
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        return ks.getKey(KEY_ALIAS, null) as? SecretKey
+        val key = ks.getKey(KEY_ALIAS, null) as? SecretKey
+        if (key != null) cachedSecretKey = key
+        return key
     }
 
     private fun getOrCreateKey(): SecretKey {
@@ -104,7 +115,7 @@ class AndroidKeyStoreStorage(context: Context) : KeyStorage {
             .setKeySize(256)
             .build()
         generator.init(spec)
-        return generator.generateKey()
+        return generator.generateKey().also { cachedSecretKey = it }
     }
 
     companion object {
