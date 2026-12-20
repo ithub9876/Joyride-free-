@@ -1,0 +1,75 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="app_name" translatable="false">Joyride</string>
+    <string name="configure_provider_cta">Configure AI provider</string>
+    <string name="switch_account">Switch provider or model</string>
+    <string name="controls_name">Joyride Controls</string>
+    <string name="controls_wait">Connecting to Joyride Controls…</string>
+    <string name="controls_timeout">Joyride Controls didn’t connect. Tap Start to try again.</string>
+    <string name="controls_hint">Tap %1$s.\nBlocked? Return to Joyride.</string>
+    <string name="home_credit">Independent AI Agent\nConfigure any supported provider</string>
+    <string name="more_options">More options</string>
+    <string name="replay_setup">Replay setup</string>
+    <string name="sign_out">Clear credentials</string>
+    <string name="widget_name">Start Joyride</string>
+    <string name="widget_description">Start a voice session with Joy.</string>
+    <string name="add_widget">Add Widget to Home</string>
+    <string name="add_tile">Add to Quick Settings</string>
+    <string name="tile_active">Active</string>
+    <string name="tile_inactive">Inactive</string>
+    <string name="tile_already_added">Joyride is already in Quick Settings.</string>
+    <string name="manual_tile">Open Quick Settings, tap Edit, and add Joyride.</string>
+    <string name="manual_widget">Touch and hold an empty spot on your Home screen, then choose Widgets → Joyride → Start Joyride.</string>
+    <!-- The animation paints each dot independently. -->
+    <string name="connecting" tools:ignore="TypographyEllipsis">Connecting...</string>
+    <string name="listening">Listening</string>
+    <string name="voice_greeting">"Let's ride!"</string>
+    <string name="working">Working</string>
+    <string name="access">During a session, Joyride reads the focused window, taps, swipes and edits text on your behalf. Screen sharing starts separately. Return to Joyride and tap Stop to end control.</string>
+    <string name="meet_joy">Open the foil pouch to meet Joy</string>
+    <string name="greeting">"Hi, I'm Joy."</string>
+    <string name="sharing_notice">While in use, Joyride sends voice requests and screen captures to %1$s.</string>
+    <string name="enable_controls">Turn on %1$s to let Joy use any apps you have installed.</string>
+    <string name="access_help_title">Did Android block Joyride?</string>
+    <string name="access_help">In App info, tap ⋮ and choose\n<b>Allow restricted settings</b>.</string>
+    <string name="open_app_info">Open App info</string>
+    <string name="retry_title">Back to Accessibility</string>
+    <string name="retry_help">Tap <b>^1</b>, then turn on\n<b>Use ^1</b>.</string>
+    <string name="still_blocked">Still blocked?</string>
+    <string name="open_accessibility">Open Accessibility</string>
+    <string name="start_voice">Start Joyride with voice</string>
+    <string name="stop_session">Stop Joyride</string>
+    <string name="session_active">Joyride is active</string>
+    <string name="pill_timeout">Max session length hit</string>
+
+    <!-- Independent AI provider setup and task controls using existing OptionsDialog style -->
+    <string name="provider_setup_title">AI Provider</string>
+    <string name="provider_gemini">Google Gemini</string>
+    <string name="provider_openrouter">OpenRouter</string>
+    <string name="provider_openai_compat">OpenAI-Compatible</string>
+    <string name="provider_local">Local Server</string>
+    <string name="provider_type_label">Provider</string>
+    <string name="api_key_label">API key</string>
+    <string name="api_key_hint">Enter your API key</string>
+    <string name="api_key_optional_hint">Optional for local servers</string>
+    <string name="base_url_label">Endpoint base URL</string>
+    <string name="model_label">Model</string>
+    <string name="refresh_models">Load models</string>
+    <string name="enter_key_for_models">Enter API key to load your models</string>
+    <string name="loading_models">Loading models from your API key…</string>
+    <string name="models_loaded">%1$d models loaded from your API key</string>
+    <string name="custom_model_option">Custom model ID…</string>
+    <string name="custom_model_hint">Enter custom model ID</string>
+    <string name="test_and_save">Verify &amp; continue</string>
+    <string name="save_without_test">Save without testing</string>
+    <string name="testing_connection">Verifying provider…</string>
+    <string name="provider_saved">Provider ready</string>
+    <string name="enter_task_title">What should Joy do?</string>
+    <string name="enter_task_hint">Type a command or request</string>
+    <string name="send_task">Start task</string>
+    <string name="type_task_option">Type a task</string>
+    <string name="safety_confirm_title">Confirm sensitive action</string>
+    <string name="safety_allow">Allow</string>
+    <string name="safety_deny">Deny</string>
+    <string name="error_title">Session stopped</string>
+    <string name="retry_action">Retry</string>
+</resources>

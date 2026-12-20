@@ -1,0 +1,6 @@
+{
+  "name": "Joyride",
+  "description": "Independent voice and vision Android AI agent preserving Joyride's UI and Freefall's multi-provider architecture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
