@@ -40,7 +40,8 @@ object AgentPrompts {
             fail "reason"             - call if the task cannot be completed (e.g. login wall or missing app)
 
             Rules:
-            - Act step by step: emit 1 to 3 focused commands per turn, then wait for the updated screen.
+            - Be fast and decisive: emit 1 to 4 deterministic commands in one turn when targets are visible on screen (for example: click an input field, type "query", and press enter together).
+            - Do not call move before click (click already moves the cursor). Avoid wait unless waiting for an app or page load.
             - Always tap an editable field first before calling type "..." unless it is already focused.
             - Never attempt to read or enter passwords, PINs, or payment security codes.
             - If the previous action had no effect, try a different target, scroll, or navigate with back/apps/home.

@@ -72,4 +72,10 @@
     <string name="safety_deny">Deny</string>
     <string name="error_title">Session stopped</string>
     <string name="retry_action">Retry</string>
+    <string name="island_standby">Say “Joyride”</string>
+    <string name="island_listening">Listening…</string>
+    <string name="island_not_listening">Not listening</string>
+    <string name="island_working">Working…</string>
+    <string name="island_done">Done</string>
+    <string name="session_standby_note">Listening for “Joyride” · Tap to stop</string>
 </resources>

@@ -2,6 +2,7 @@ package inc.`fun`.joyride.agent
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -13,22 +14,33 @@ import java.util.Locale
 import kotlin.coroutines.resume
 
 /**
- * Captures one spoken task via Android's SpeechRecognizer on the main thread,
- * returning an honest result when speech recognition is unavailable or hears nothing.
+ * Captures spoken input via Android's SpeechRecognizer on the main thread with live RMS
+ * levels, partial results for instant wake-word UI feedback, and optional on-device mode.
  */
 class VoiceInputManager(private val context: Context) {
 
     sealed interface VoiceOutcome {
         data class Transcript(val text: String) : VoiceOutcome
-        data class Failure(val reason: String, val recognizerMissing: Boolean = false) : VoiceOutcome
+        data class Failure(
+            val reason: String,
+            val recognizerMissing: Boolean = false,
+            val errorCode: Int = 0
+        ) : VoiceOutcome
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
+    private var activeCancelResume: (() -> Unit)? = null
+    @Volatile
+    private var onDeviceDisabled = false
 
     fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
-    suspend fun listenOnce(onRmsDb: (Float) -> Unit = {}): VoiceOutcome {
+    suspend fun listenOnce(
+        preferOnDevice: Boolean = false,
+        onRmsDb: (Float) -> Unit = {},
+        onPartial: (String) -> Unit = {}
+    ): VoiceOutcome {
         if (!isAvailable()) {
             return VoiceOutcome.Failure(
                 reason = "Voice recognition is not available on this device. Use Type a task from More options.",
@@ -39,7 +51,23 @@ class VoiceInputManager(private val context: Context) {
         return suspendCancellableCoroutine { cont ->
             mainHandler.post {
                 if (!cont.isActive) return@post
-                val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+                cleanupImmediate(notifyCancelled = true)
+                val useOnDevice = preferOnDevice &&
+                    !onDeviceDisabled &&
+                    Build.VERSION.SDK_INT >= 31 &&
+                    runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
+
+                val sr = runCatching {
+                    if (useOnDevice && Build.VERSION.SDK_INT >= 31) {
+                        SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+                    } else {
+                        SpeechRecognizer.createSpeechRecognizer(context)
+                    }
+                }.getOrNull() ?: runCatching {
+                    onDeviceDisabled = true
+                    SpeechRecognizer.createSpeechRecognizer(context)
+                }.getOrNull()
+
                 if (sr == null) {
                     if (cont.isActive) {
                         cont.resume(
@@ -52,6 +80,11 @@ class VoiceInputManager(private val context: Context) {
                     return@post
                 }
                 recognizer = sr
+                activeCancelResume = {
+                    if (cont.isActive) {
+                        cont.resume(VoiceOutcome.Failure("Cancelled.", errorCode = -1))
+                    }
+                }
 
                 sr.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) = Unit
@@ -59,11 +92,26 @@ class VoiceInputManager(private val context: Context) {
                     override fun onRmsChanged(rmsdB: Float) = onRmsDb(rmsdB)
                     override fun onBufferReceived(buffer: ByteArray?) = Unit
                     override fun onEndOfSpeech() = Unit
-                    override fun onPartialResults(partialResults: Bundle?) = Unit
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val partial = partialResults
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                        if (partial.isNotEmpty()) {
+                            onPartial(partial)
+                        }
+                    }
+
                     override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
                     override fun onError(error: Int) {
-                        cleanup()
+                        if (useOnDevice && (error == 12 || error == 13 || error == 14 || error == SpeechRecognizer.ERROR_SERVER)) {
+                            onDeviceDisabled = true
+                        }
+                        activeCancelResume = null
+                        cleanupImmediate(notifyCancelled = false)
                         if (!cont.isActive) return
                         val msg = when (error) {
                             SpeechRecognizer.ERROR_AUDIO -> "Microphone audio error."
@@ -75,7 +123,7 @@ class VoiceInputManager(private val context: Context) {
                             SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy."
                             else -> "Speech recognition failed ($error)."
                         }
-                        cont.resume(VoiceOutcome.Failure(msg))
+                        cont.resume(VoiceOutcome.Failure(msg, errorCode = error))
                     }
 
                     override fun onResults(results: Bundle?) {
@@ -84,10 +132,11 @@ class VoiceInputManager(private val context: Context) {
                             ?.firstOrNull()
                             ?.trim()
                             .orEmpty()
-                        cleanup()
+                        activeCancelResume = null
+                        cleanupImmediate(notifyCancelled = false)
                         if (!cont.isActive) return
                         if (best.isEmpty()) {
-                            cont.resume(VoiceOutcome.Failure("No speech heard."))
+                            cont.resume(VoiceOutcome.Failure("No speech heard.", errorCode = SpeechRecognizer.ERROR_NO_MATCH))
                         } else {
                             cont.resume(VoiceOutcome.Transcript(best))
                         }
@@ -100,10 +149,16 @@ class VoiceInputManager(private val context: Context) {
                         RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
                     )
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                    if (preferOnDevice) {
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 8_000L)
+                    }
                 }
                 runCatching { sr.startListening(intent) }.onFailure {
-                    cleanup()
+                    if (useOnDevice) onDeviceDisabled = true
+                    activeCancelResume = null
+                    cleanupImmediate(notifyCancelled = false)
                     if (cont.isActive) {
                         cont.resume(VoiceOutcome.Failure("Unable to start voice listening."))
                     }
@@ -115,13 +170,20 @@ class VoiceInputManager(private val context: Context) {
     }
 
     fun cancel() {
-        mainHandler.post { cleanup() }
+        mainHandler.post { cleanupImmediate(notifyCancelled = true) }
     }
 
-    private fun cleanup() {
-        val sr = recognizer ?: return
+    private fun cleanupImmediate(notifyCancelled: Boolean) {
+        val sr = recognizer
         recognizer = null
-        runCatching { sr.cancel() }
-        runCatching { sr.destroy() }
+        if (sr != null) {
+            runCatching { sr.cancel() }
+            runCatching { sr.destroy() }
+        }
+        val resumeCancel = activeCancelResume
+        activeCancelResume = null
+        if (notifyCancelled) {
+            resumeCancel?.invoke()
+        }
     }
 }

@@ -130,7 +130,7 @@ class AgentEngine(
                     }
 
                     val targetNode = resolveTargetNode(cmd, env, obs)
-                    val focusedNode = env.focusedNode()
+                    val focusedNode = if (needsFocusedNodeCheck(cmd)) env.focusedNode() else null
                     val allowed = safetyGate.checkAndConfirm(
                         command = cmd,
                         screenText = obs.accessibilitySummary,
@@ -171,7 +171,7 @@ class AgentEngine(
                 provider.stream(
                     messages = messages,
                     images = listOf(obs.frame),
-                    maxTokens = 600
+                    maxTokens = 320
                 ) { delta ->
                     if (haltEarly || safetyGate.killSwitch.aborted) return@stream
                     rawReply.append(delta)
@@ -265,6 +265,14 @@ class AgentEngine(
         }
     }
 
+    private fun needsFocusedNodeCheck(cmd: AgentCommand): Boolean = when (cmd) {
+        is AgentCommand.Click,
+        is AgentCommand.DoubleClick,
+        is AgentCommand.TypeText,
+        is AgentCommand.PressKey -> true
+        else -> false
+    }
+
     private suspend fun resolveTargetNode(
         cmd: AgentCommand,
         env: Environment,
@@ -322,7 +330,7 @@ class AgentEngine(
     companion object {
         private const val MAX_HISTORY_TURNS = 8
         private const val MAX_BLIP_RETRIES = 2
-        private const val COMMAND_GAP_MS = 120L
-        private const val TURN_SETTLE_MS = 450L
+        private const val COMMAND_GAP_MS = 30L
+        private const val TURN_SETTLE_MS = 100L
     }
 }

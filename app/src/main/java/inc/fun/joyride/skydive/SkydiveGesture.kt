@@ -78,7 +78,7 @@ internal class SkydiveGesture(
         when (method) {
             "skydive_cursor" -> done(true)
             "click" -> dispatch(StrokeDescription(at(x, y), 0,
-                if (p.optString("mouse_button") == "right") 600 else 45), done)
+                if (p.optString("mouse_button") == "right") 540 else 32), done)
             "drag" -> when (phase) {
                 "down" -> {
                     lastId = id
@@ -91,7 +91,7 @@ internal class SkydiveGesture(
                     if (touch == null) return done(false)
                     if (x == touch.x && y == touch.y) return done(true)
                     val path = at(touch.x, touch.y).apply { lineTo(x, y) }
-                    touch.stroke = touch.stroke.continueStroke(path, 0, 32, true)
+                    touch.stroke = touch.stroke.continueStroke(path, 0, 24, true)
                     touch.x = x
                     touch.y = y
                     touch.send(done)
@@ -101,8 +101,8 @@ internal class SkydiveGesture(
                     val endX = p.getInt("to_x").toFloat().coerceIn(0f, width.toFloat()) * sx
                     val endY = p.getInt("to_y").toFloat().coerceIn(0f, height.toFloat()) * sy
                     val path = at(x, y).apply { lineTo(endX, endY) }
-                    overlay.point(endX, endY, false, 200)
-                    dispatch(StrokeDescription(path, 0, 200), done)
+                    main.postDelayed({ overlay.point(endX, endY, false, 145) }, 28L)
+                    dispatch(StrokeDescription(path, 0, 145), done)
                 }
                 else -> done(false)
             }

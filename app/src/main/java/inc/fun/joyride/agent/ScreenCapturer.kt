@@ -54,11 +54,18 @@ class ScreenCapturer(
     private var captureSize: Size = fitCaptureSize(screenWidth, screenHeight)
     private val latestCapture = AtomicReference<CapturedScreen?>(null)
     @Volatile
+    private var pendingWaiter: kotlinx.coroutines.CompletableDeferred<CapturedScreen?>? = null
+    @Volatile
+    private var paused = false
+    @Volatile
+    private var lastExtractAtMs = 0L
+    @Volatile
     private var closed = false
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             closed = true
+            pendingWaiter?.complete(null)
             onStopped()
         }
     }
@@ -66,6 +73,10 @@ class ScreenCapturer(
     init {
         projection.registerCallback(projectionCallback, handler)
         setupSurface(captureSize)
+    }
+
+    fun setPaused(pause: Boolean) {
+        paused = pause
     }
 
     @Synchronized
@@ -79,23 +90,48 @@ class ScreenCapturer(
         setupSurface(next)
     }
 
-    suspend fun awaitFreshFrame(timeoutMs: Long = 1_600L): CapturedScreen? {
+    suspend fun awaitFreshFrame(timeoutMs: Long = 1_400L): CapturedScreen? {
         if (closed) return null
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (!closed) {
-            val polled = withContext(Dispatchers.IO) { pollLatestFrame() } ?: latestCapture.get()
-            if (polled != null) return polled
-            if (System.currentTimeMillis() >= deadline) return null
-            delay(40L)
+        paused = false
+        val polled = withContext(Dispatchers.IO) { pollLatestFrame() }
+        if (polled != null) return polled
+
+        val existing = latestCapture.get()
+        if (existing != null) return existing
+
+        val waiter = kotlinx.coroutines.CompletableDeferred<CapturedScreen?>()
+        pendingWaiter = waiter
+        val immediate = withContext(Dispatchers.IO) { pollLatestFrame() }
+        if (immediate != null) {
+            pendingWaiter = null
+            return immediate
         }
-        return null
+        return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { waiter.await() }
+            ?: latestCapture.get()
+            ?: withContext(Dispatchers.IO) { pollLatestFrame() }
     }
 
     private fun setupSurface(size: Size) {
         val reader = ImageReader.newInstance(size.width, size.height, PixelFormat.RGBA_8888, 2)
         reader.setOnImageAvailableListener({ r ->
-            if (!closed) {
-                extractFromReader(r)?.let { latestCapture.set(it) }
+            if (closed) return@setOnImageAvailableListener
+            val waiter = pendingWaiter
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (paused && waiter == null) {
+                runCatching { r.acquireLatestImage()?.close() }
+                return@setOnImageAvailableListener
+            }
+            if (waiter == null && now - lastExtractAtMs < MIN_BACKGROUND_INTERVAL_MS) {
+                // Keep the latest surface frame queued without burning CPU on 60fps JPEG encoding during animations.
+                return@setOnImageAvailableListener
+            }
+            extractFromReader(r)?.let { captured ->
+                lastExtractAtMs = now
+                latestCapture.set(captured)
+                if (waiter != null) {
+                    pendingWaiter = null
+                    waiter.complete(captured)
+                }
             }
         }, handler)
         imageReader = reader
@@ -113,7 +149,10 @@ class ScreenCapturer(
 
     private fun pollLatestFrame(): CapturedScreen? {
         val reader = imageReader ?: return null
-        return extractFromReader(reader)
+        return extractFromReader(reader)?.also {
+            lastExtractAtMs = android.os.SystemClock.elapsedRealtime()
+            latestCapture.set(it)
+        }
     }
 
     private fun extractFromReader(reader: ImageReader): CapturedScreen? {
@@ -138,8 +177,8 @@ class ScreenCapturer(
             }
             try {
                 val thumb = ChangeGate.downsampleGray(cropped)
-                val out = ByteArrayOutputStream(32 * 1024)
-                cropped.compress(Bitmap.CompressFormat.JPEG, 72, out)
+                val out = ByteArrayOutputStream(24 * 1024)
+                cropped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
                 CapturedScreen(
                     frame = ImageFrame(jpeg = out.toByteArray(), width = w, height = h),
                     grayThumb = thumb,
@@ -163,6 +202,8 @@ class ScreenCapturer(
     override fun close() {
         if (closed) return
         closed = true
+        pendingWaiter?.complete(null)
+        pendingWaiter = null
         teardownSurface()
         runCatching { projection.unregisterCallback(projectionCallback) }
         runCatching { projection.stop() }
@@ -170,7 +211,9 @@ class ScreenCapturer(
     }
 
     companion object {
-        private const val MAX_EDGE = 1024
+        private const val MAX_EDGE = 896
+        private const val JPEG_QUALITY = 68
+        private const val MIN_BACKGROUND_INTERVAL_MS = 350L
 
         fun fitCaptureSize(screenWidth: Int, screenHeight: Int): Size {
             val sw = screenWidth.coerceAtLeast(2)
