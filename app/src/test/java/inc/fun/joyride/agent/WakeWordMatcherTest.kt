@@ -22,4 +22,32 @@ class WakeWordMatcherTest {
         assertEquals(WakeWordMatcher.Match.None, WakeWordMatcher.match("open YouTube"))
         assertEquals(WakeWordMatcher.Match.None, WakeWordMatcher.match("we had a fun ride today"))
     }
+
+    @Test
+    fun resolvesDirectFollowUpsInterruptsAndExits() {
+        assertEquals(
+            WakeWordMatcher.SpokenIntent.RunTask("open YouTube"),
+            WakeWordMatcher.resolveIntent("open YouTube")
+        )
+        assertEquals(
+            WakeWordMatcher.SpokenIntent.RunTask("search lo-fi beats"),
+            WakeWordMatcher.resolveIntent("Joyride search lo-fi beats")
+        )
+        assertEquals(
+            WakeWordMatcher.SpokenIntent.StopCurrentTask,
+            WakeWordMatcher.resolveIntent("stop")
+        )
+        assertEquals(
+            WakeWordMatcher.SpokenIntent.StopCurrentTask,
+            WakeWordMatcher.resolveIntent("never mind")
+        )
+        assertEquals(
+            WakeWordMatcher.SpokenIntent.EndSession,
+            WakeWordMatcher.resolveIntent("stop joyride")
+        )
+        assertEquals(
+            WakeWordMatcher.SpokenIntent.WakeOnly,
+            WakeWordMatcher.resolveIntent("Joyride")
+        )
+    }
 }

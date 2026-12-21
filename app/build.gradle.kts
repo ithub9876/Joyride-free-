@@ -14,8 +14,8 @@ android {
     applicationId = "com.aistudio.joyride.krmqvx"
     minSdk = 30
     targetSdk = 37
-    versionCode = 28
-    versionName = "0.1.28-freefall"
+    versionCode = 30
+    versionName = "0.1.30-freefall"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

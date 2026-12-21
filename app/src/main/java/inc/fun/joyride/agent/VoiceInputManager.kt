@@ -14,8 +14,9 @@ import java.util.Locale
 import kotlin.coroutines.resume
 
 /**
- * Captures spoken input via Android's SpeechRecognizer on the main thread with live RMS
- * levels, partial results for instant wake-word UI feedback, and optional on-device mode.
+ * Captures spoken input via Android's SpeechRecognizer on the main thread with a fast
+ * partial-transcript pause commit so commands trigger promptly after a brief pause,
+ * even when background audio (such as a podcast) is active.
  */
 class VoiceInputManager(private val context: Context) {
 
@@ -31,6 +32,8 @@ class VoiceInputManager(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var activeCancelResume: (() -> Unit)? = null
+    private var pauseCommitRunnable: Runnable? = null
+    private var fallbackCommitRunnable: Runnable? = null
     @Volatile
     private var onDeviceDisabled = false
 
@@ -38,6 +41,7 @@ class VoiceInputManager(private val context: Context) {
 
     suspend fun listenOnce(
         preferOnDevice: Boolean = false,
+        commitOnPause: Boolean = true,
         onRmsDb: (Float) -> Unit = {},
         onPartial: (String) -> Unit = {}
     ): VoiceOutcome {
@@ -80,10 +84,45 @@ class VoiceInputManager(private val context: Context) {
                     return@post
                 }
                 recognizer = sr
+                var latestPartial = ""
+                var stopRequested = false
+
+                fun clearCommitTimers() {
+                    pauseCommitRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pauseCommitRunnable = null
+                    fallbackCommitRunnable?.let { mainHandler.removeCallbacks(it) }
+                    fallbackCommitRunnable = null
+                }
+
                 activeCancelResume = {
+                    clearCommitTimers()
                     if (cont.isActive) {
                         cont.resume(VoiceOutcome.Failure("Cancelled.", errorCode = -1))
                     }
+                }
+
+                fun schedulePauseCommit() {
+                    if (!commitOnPause || stopRequested || latestPartial.isBlank()) return
+                    pauseCommitRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val commit = Runnable {
+                        if (!cont.isActive || recognizer !== sr || stopRequested) return@Runnable
+                        stopRequested = true
+                        runCatching { sr.stopListening() }
+                        val fallback = Runnable {
+                            if (!cont.isActive || recognizer !== sr) return@Runnable
+                            val committed = latestPartial.trim()
+                            clearCommitTimers()
+                            activeCancelResume = null
+                            cleanupImmediate(notifyCancelled = false)
+                            if (committed.isNotEmpty() && cont.isActive) {
+                                cont.resume(VoiceOutcome.Transcript(committed))
+                            }
+                        }
+                        fallbackCommitRunnable = fallback
+                        mainHandler.postDelayed(fallback, FINALIZE_GRACE_MS)
+                    }
+                    pauseCommitRunnable = commit
+                    mainHandler.postDelayed(commit, PARTIAL_PAUSE_COMMIT_MS)
                 }
 
                 sr.setRecognitionListener(object : RecognitionListener {
@@ -91,7 +130,9 @@ class VoiceInputManager(private val context: Context) {
                     override fun onBeginningOfSpeech() = Unit
                     override fun onRmsChanged(rmsdB: Float) = onRmsDb(rmsdB)
                     override fun onBufferReceived(buffer: ByteArray?) = Unit
-                    override fun onEndOfSpeech() = Unit
+                    override fun onEndOfSpeech() {
+                        pauseCommitRunnable?.let { mainHandler.removeCallbacks(it) }
+                    }
 
                     override fun onPartialResults(partialResults: Bundle?) {
                         val partial = partialResults
@@ -100,19 +141,28 @@ class VoiceInputManager(private val context: Context) {
                             ?.trim()
                             .orEmpty()
                         if (partial.isNotEmpty()) {
+                            val changed = partial != latestPartial
+                            latestPartial = partial
                             onPartial(partial)
+                            if (changed) schedulePauseCommit()
                         }
                     }
 
                     override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
                     override fun onError(error: Int) {
+                        clearCommitTimers()
                         if (useOnDevice && (error == 12 || error == 13 || error == 14 || error == SpeechRecognizer.ERROR_SERVER)) {
                             onDeviceDisabled = true
                         }
                         activeCancelResume = null
                         cleanupImmediate(notifyCancelled = false)
                         if (!cont.isActive) return
+                        // If user already spoke clear text and paused right before an audio/timeout error, use it.
+                        if (stopRequested && latestPartial.isNotBlank()) {
+                            cont.resume(VoiceOutcome.Transcript(latestPartial))
+                            return
+                        }
                         val msg = when (error) {
                             SpeechRecognizer.ERROR_AUDIO -> "Microphone audio error."
                             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required."
@@ -127,11 +177,13 @@ class VoiceInputManager(private val context: Context) {
                     }
 
                     override fun onResults(results: Bundle?) {
+                        clearCommitTimers()
                         val best = results
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()
                             ?.trim()
                             .orEmpty()
+                            .ifEmpty { latestPartial }
                         activeCancelResume = null
                         cleanupImmediate(notifyCancelled = false)
                         if (!cont.isActive) return
@@ -151,11 +203,12 @@ class VoiceInputManager(private val context: Context) {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                    if (preferOnDevice) {
-                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 8_000L)
-                    }
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 600L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 500L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 250L)
                 }
                 runCatching { sr.startListening(intent) }.onFailure {
+                    clearCommitTimers()
                     if (useOnDevice) onDeviceDisabled = true
                     activeCancelResume = null
                     cleanupImmediate(notifyCancelled = false)
@@ -174,6 +227,11 @@ class VoiceInputManager(private val context: Context) {
     }
 
     private fun cleanupImmediate(notifyCancelled: Boolean) {
+        pauseCommitRunnable?.let { mainHandler.removeCallbacks(it) }
+        pauseCommitRunnable = null
+        fallbackCommitRunnable?.let { mainHandler.removeCallbacks(it) }
+        fallbackCommitRunnable = null
+
         val sr = recognizer
         recognizer = null
         if (sr != null) {
@@ -185,5 +243,10 @@ class VoiceInputManager(private val context: Context) {
         if (notifyCancelled) {
             resumeCancel?.invoke()
         }
+    }
+
+    private companion object {
+        const val PARTIAL_PAUSE_COMMIT_MS = 650L
+        const val FINALIZE_GRACE_MS = 350L
     }
 }

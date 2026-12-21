@@ -10,12 +10,7 @@ import org.json.JSONObject
 import kotlin.math.roundToInt
 
 /** The cursor, ink and messages never intercept user touches; safety prompts appear as compact dark dialogs. */
-internal class SkydiveOverlays(
-    private val ax: SkydiveWindows,
-    announcementMs: Long,
-    onIslandTapListen: () -> Unit = {},
-    onIslandTapStop: () -> Unit = {}
-) : AutoCloseable {
+internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: Long) : AutoCloseable {
     private val wm = ax.getSystemService(WindowManager::class.java)!!
     private fun dp(v: Int) = (v * ax.resources.displayMetrics.density).roundToInt()
     private fun layout(w: Int, h: Int, flags: Int) = WindowManager.LayoutParams(
@@ -30,9 +25,9 @@ internal class SkydiveOverlays(
     private val topInset = wm.maximumWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
         WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()
     ).top
+    private val banner = SkydiveAnnouncement(ax, announcementMs)
     private val ink = SkydiveInk(ax)
     private val pointer = SkydivePointer(ax)
-    private val island = DynamicIslandView(ax, onIslandTapListen, onIslandTapStop)
     private var confirmOverlay: View? = null
 
     private val layer = FrameLayout(ax).apply {
@@ -40,19 +35,16 @@ internal class SkydiveOverlays(
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         addView(ink, MATCH_PARENT, MATCH_PARENT)
         addView(pointer, MATCH_PARENT, MATCH_PARENT)
+        addView(
+            banner,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+                .apply { setMargins(dp(16), topInset + dp(8), dp(16), dp(48)) }
+        )
     }
 
     init {
         pointer.connecting()
         wm.addView(layer, layout(MATCH_PARENT, MATCH_PARENT, FLAG_NOT_TOUCHABLE or FLAG_KEEP_SCREEN_ON))
-        wm.addView(
-            island,
-            layout(WRAP_CONTENT, WRAP_CONTENT, 0).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = topInset + dp(6)
-                title = "Joyride Dynamic Island"
-            }
-        )
     }
 
     fun connected(voice: Boolean) {
@@ -61,32 +53,14 @@ internal class SkydiveOverlays(
 
     fun dismissGreeting() = pointer.dismissGreeting()
 
-    fun setIslandState(state: DynamicIslandView.State, detail: String? = null) {
-        island.showState(state, detail)
-        if (state == DynamicIslandView.State.WORKING || state == DynamicIslandView.State.LISTENING) {
-            pointer.dismissGreeting()
-        }
-    }
-
-    fun updateIslandAudio(rmsDb: Float) {
-        island.updateAudioRms(rmsDb)
-    }
-
-    fun performWakeHaptic() {
-        island.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-    }
-
-    fun announce(value: String, persistent: Boolean = false): Boolean {
-        if (value.isBlank()) return false
-        pointer.dismissGreeting()
-        island.showState(DynamicIslandView.State.WORKING, value.trim())
-        return true
-    }
+    fun announce(value: String, persistent: Boolean = false) =
+        banner.show(value, persistent = persistent).also { if (it) pointer.dismissGreeting() }
 
     fun draw(params: JSONObject, width: Int, height: Int): Boolean {
         if (!layer.isAttachedToWindow) return false
         if (params.optBoolean("clear")) {
             ink.clear()
+            banner.dismiss()
             return true
         }
         return ink.add(params, width, height).also { if (it) pointer.dismissGreeting() }
@@ -99,6 +73,7 @@ internal class SkydiveOverlays(
     fun targetChanged(available: Boolean) {
         ink.clear()
         pointer.targetChanged(available)
+        banner.dismiss()
     }
 
     fun showSafetyConfirmation(summary: String, onDecision: (Boolean) -> Unit) {
@@ -206,7 +181,6 @@ internal class SkydiveOverlays(
     override fun close() {
         dismissSafetyConfirmation()
         targetChanged(false)
-        if (island.parent != null) wm.removeViewImmediate(island)
         if (layer.parent != null) wm.removeViewImmediate(layer)
     }
 }

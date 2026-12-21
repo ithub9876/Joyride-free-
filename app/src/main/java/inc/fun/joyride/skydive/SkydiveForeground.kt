@@ -2,6 +2,7 @@ package inc.`fun`.joyride.skydive
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -16,12 +17,15 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.speech.SpeechRecognizer
 import android.util.Log
-import android.view.HapticFeedbackConstants
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -34,6 +38,7 @@ import inc.`fun`.joyride.agent.AgentCommand
 import inc.`fun`.joyride.agent.AgentEngine
 import inc.`fun`.joyride.agent.CommandParser
 import inc.`fun`.joyride.agent.KillSwitch
+import inc.`fun`.joyride.agent.LocalFastPath
 import inc.`fun`.joyride.agent.SafetyConfirmationRequester
 import inc.`fun`.joyride.agent.SafetyGate
 import inc.`fun`.joyride.agent.ScreenCapturer
@@ -44,11 +49,15 @@ import inc.`fun`.joyride.agent.config.ProviderConfig
 import inc.`fun`.joyride.agent.config.ProviderConfigStore
 import inc.`fun`.joyride.agent.provider.CoordinateSpace
 import inc.`fun`.joyride.agent.provider.ProviderFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -58,6 +67,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import kotlin.coroutines.resume
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class SkydiveForeground : Service() {
@@ -69,14 +79,24 @@ class SkydiveForeground : Service() {
         private const val EXTRA_PROJECTION = "projection"
         private const val EXTRA_RESULT_CODE = "resultCode"
         private const val EXTRA_TASK = "task"
-        private const val ANNOUNCEMENT_MS = 4_000L
+        private const val ANNOUNCEMENT_MS = 3_000L
         private const val HOLD_LIMIT_MS = 8_000L
         private const val MAX_TASK_MS = 180_000L
+        private const val FOLLOW_UP_DIRECT_WINDOW_MS = 10_000L
+    }
+
+    private sealed interface CoordinatorEvent {
+        data class RunTask(val task: String) : CoordinatorEvent
+        data object StopCurrentTask : CoordinatorEvent
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var agentJob: Job? = null
+    private var coordinatorJob: Job? = null
+    private var voiceLoopJob: Job? = null
+    @Volatile
+    private var activeTaskJob: Job? = null
+    private val events = Channel<CoordinatorEvent>(Channel.UNLIMITED)
     private val killSwitch = KillSwitch()
 
     private lateinit var ax: SkydiveWindows
@@ -91,7 +111,7 @@ class SkydiveForeground : Service() {
     private var frameCount = 0
     private var ending = false
     @Volatile
-    private var manualListenRequested = false
+    private var lastActivityAtMs = 0L
     private val startedAt = SystemClock.elapsedRealtime()
 
     @Volatile
@@ -173,15 +193,7 @@ class SkydiveForeground : Service() {
 
         try {
             screen = ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
-            controls = SkydiveOverlays(
-                ax = ax,
-                announcementMs = ANNOUNCEMENT_MS,
-                onIslandTapListen = {
-                    manualListenRequested = true
-                    voiceInput?.cancel()
-                },
-                onIslandTapStop = { end() }
-            )
+            controls = SkydiveOverlays(ax, ANNOUNCEMENT_MS)
             gesture = SkydiveGesture(ax, screen, controls!!, HOLD_LIMIT_MS)
             capturer = ScreenCapturer(
                 context = this,
@@ -192,12 +204,11 @@ class SkydiveForeground : Service() {
                 onStopped = { main.post { end("Screen sharing stopped") } }
             )
             voiceInput = VoiceInputManager(this)
+            lastActivityAtMs = SystemClock.elapsedRealtime()
             StartWidget.refresh(this)
             MainActivity.update(getString(R.string.connecting))
 
-            agentJob = serviceScope.launch {
-                runContinuousSession(initialTypedTask = task, config = providerConfig, hasMic = hasMic)
-            }
+            startLiveSession(initialTypedTask = task, config = providerConfig, hasMic = hasMic)
         } catch (exc: Exception) {
             Log.e("Joyride", "Session startup failed", exc)
             end("Could not start screen sharing. Check app control and try again.")
@@ -206,7 +217,7 @@ class SkydiveForeground : Service() {
         return START_NOT_STICKY
     }
 
-    private suspend fun runContinuousSession(
+    private fun startLiveSession(
         initialTypedTask: String,
         config: ProviderConfig,
         hasMic: Boolean
@@ -228,158 +239,148 @@ class SkydiveForeground : Service() {
             }
         }
 
-        // If started with a typed task, run it right away first.
-        if (initialTypedTask.isNotBlank()) {
-            withContext(Dispatchers.Main) {
-                controls?.connected(voice = false)
-                controls?.setIslandState(DynamicIslandView.State.WORKING, initialTypedTask.trim())
-                MainActivity.update(getString(R.string.working))
-                observe()
-                goHomeIfInSelf()
-            }
-            delay(180L)
-            executeSingleTask(initialTypedTask.trim(), provider, safetyRequester)
-            if (!hasMic || voiceInput?.isAvailable() != true) {
-                main.post { end(reason = null, timedOut = false) }
-                return
-            }
-        } else {
-            // Voice launch: immediately greet & capture one first command, then stay in "Joyride" standby.
-            withContext(Dispatchers.Main) {
-                controls?.connected(voice = true)
-                controls?.setIslandState(DynamicIslandView.State.LISTENING)
-                MainActivity.update(getString(R.string.listening))
-                observe()
-                goHomeIfInSelf()
-            }
-            val firstCommand = captureDirectCommand()
-            if (firstCommand != null) {
-                val cleaned = when (val m = WakeWordMatcher.match(firstCommand)) {
-                    is WakeWordMatcher.Match.WithCommand -> m.command
-                    WakeWordMatcher.Match.WakeOnly -> captureDirectCommand()
-                    WakeWordMatcher.Match.None -> firstCommand
+        coordinatorJob = serviceScope.launch {
+            for (ev in events) {
+                if (ending || active !== this@SkydiveForeground) break
+                // Always preempt any running task cleanly before launching the next one.
+                killSwitch.trigger()
+                withContext(Dispatchers.Main) { gesture?.cancel() }
+                activeTaskJob?.cancelAndJoin()
+                activeTaskJob = null
+                killSwitch.reset()
+
+                when (ev) {
+                    CoordinatorEvent.StopCurrentTask -> {
+                        capturer?.setPaused(true)
+                        lastActivityAtMs = SystemClock.elapsedRealtime()
+                        withContext(Dispatchers.Main) {
+                            target = null
+                            controls?.targetChanged(false)
+                            controls?.announce("Stopped")
+                            MainActivity.update(getString(R.string.session_standby_note))
+                        }
+                    }
+                    is CoordinatorEvent.RunTask -> {
+                        if (ending || active !== this@SkydiveForeground) break
+                        lastActivityAtMs = SystemClock.elapsedRealtime()
+                        val job = serviceScope.launch {
+                            executeSingleTask(ev.task, provider, safetyRequester)
+                        }
+                        activeTaskJob = job
+                    }
                 }
-                if (!cleaned.isNullOrBlank()) {
-                    executeSingleTask(cleaned, provider, safetyRequester)
-                }
-            } else if (!ending) {
-                withContext(Dispatchers.Main) {
-                    controls?.setIslandState(DynamicIslandView.State.NOT_LISTENING)
-                }
-                delay(900L)
             }
         }
 
-        // Continuous always-on "Joyride" wake-word loop until stopped or screen locked.
-        var consecutiveErrors = 0
-        while (serviceScope.isActive && !ending && active === this) {
-            capturer?.setPaused(true)
-
-            if (manualListenRequested) {
-                manualListenRequested = false
-                delay(180L)
-                val cmd = captureDirectCommand()
-                if (!cmd.isNullOrBlank()) {
-                    val resolved = when (val m = WakeWordMatcher.match(cmd)) {
-                        is WakeWordMatcher.Match.WithCommand -> m.command
-                        WakeWordMatcher.Match.WakeOnly -> captureDirectCommand()
-                        WakeWordMatcher.Match.None -> cmd
-                    }
-                    if (!resolved.isNullOrBlank()) {
-                        executeSingleTask(resolved, provider, safetyRequester)
-                        continue
-                    }
-                }
+        if (initialTypedTask.isNotBlank()) {
+            serviceScope.launch {
                 withContext(Dispatchers.Main) {
-                    controls?.setIslandState(DynamicIslandView.State.NOT_LISTENING)
+                    controls?.connected(voice = false)
+                    observe()
                 }
-                delay(900L)
-                continue
-            }
-
-            withContext(Dispatchers.Main) {
-                controls?.setIslandState(DynamicIslandView.State.STANDBY)
-                MainActivity.update(getString(R.string.session_standby_note))
-            }
-
-            var wakePopped = false
-            val outcome = voiceInput?.listenOnce(
-                preferOnDevice = true,
-                onRmsDb = { rms ->
-                    if (wakePopped) main.post { controls?.updateIslandAudio(rms) }
-                },
-                onPartial = { partial ->
-                    if (!wakePopped && WakeWordMatcher.match(partial) != WakeWordMatcher.Match.None) {
-                        wakePopped = true
-                        main.post {
-                            controls?.setIslandState(DynamicIslandView.State.LISTENING)
-                            ax.windowRootFeedback()
-                        }
-                    } else if (wakePopped) {
-                        val trailing = when (val m = WakeWordMatcher.match(partial)) {
-                            is WakeWordMatcher.Match.WithCommand -> m.command
-                            else -> ""
-                        }
-                        if (trailing.isNotEmpty()) {
-                            main.post { controls?.setIslandState(DynamicIslandView.State.LISTENING, trailing) }
-                        }
+                events.trySend(CoordinatorEvent.RunTask(initialTypedTask.trim()))
+                if (!hasMic || voiceInput?.isAvailable() != true) {
+                    activeTaskJob?.join()
+                    // Wait one beat for task startup if coordinator just launched it.
+                    while (activeTaskJob == null && !ending && serviceScope.isActive) {
+                        delay(40L)
                     }
+                    activeTaskJob?.join()
+                    if (!ending) main.post { end(reason = null, timedOut = false) }
                 }
-            )
+            }
+        } else {
+            serviceScope.launch {
+                withContext(Dispatchers.Main) {
+                    controls?.connected(voice = true)
+                    MainActivity.update(getString(R.string.listening))
+                    observe()
+                }
+            }
+        }
 
+        if (hasMic && voiceInput?.isAvailable() == true) {
+            voiceLoopJob = serviceScope.launch {
+                runConcurrentVoiceLoop()
+            }
+        }
+    }
+
+    private suspend fun runConcurrentVoiceLoop() {
+        val audioManager = getSystemService(AudioManager::class.java)
+        var consecutiveErrors = 0
+
+        while (serviceScope.isActive && !ending && active === this) {
+            val taskRunning = activeTaskJob?.isActive == true
+            val withinFollowUpWindow =
+                SystemClock.elapsedRealtime() - lastActivityAtMs < FOLLOW_UP_DIRECT_WINDOW_MS
+
+            // If idle past the follow-up window and a podcast/music is playing, wait quietly with
+            // non-focus AudioRecord energy detection so background media is never ducked.
+            if (!taskRunning && !withinFollowUpWindow && audioManager?.isMusicActive == true) {
+                capturer?.setPaused(true)
+                val woke = awaitVoiceWhileMediaPlays(audioManager)
+                if (!woke || ending || active !== this) {
+                    delay(200L)
+                    continue
+                }
+            }
+
+            val preferOnDevice = !taskRunning && !withinFollowUpWindow
+            val outcome = voiceInput?.listenOnce(
+                preferOnDevice = preferOnDevice,
+                commitOnPause = true
+            )
             if (ending || active !== this) break
-            if (manualListenRequested) continue
 
             when (outcome) {
                 is VoiceInputManager.VoiceOutcome.Transcript -> {
                     consecutiveErrors = 0
-                    when (val match = WakeWordMatcher.match(outcome.text)) {
-                        is WakeWordMatcher.Match.WithCommand -> {
-                            executeSingleTask(match.command, provider, safetyRequester)
-                        }
-                        WakeWordMatcher.Match.WakeOnly -> {
-                            val followUp = captureDirectCommand()
-                            if (!followUp.isNullOrBlank()) {
-                                val resolved = when (val m = WakeWordMatcher.match(followUp)) {
-                                    is WakeWordMatcher.Match.WithCommand -> m.command
-                                    WakeWordMatcher.Match.WakeOnly -> null
-                                    WakeWordMatcher.Match.None -> followUp
-                                }
-                                if (!resolved.isNullOrBlank()) {
-                                    executeSingleTask(resolved, provider, safetyRequester)
-                                } else {
-                                    showNotListeningBrief()
-                                }
-                            } else {
-                                showNotListeningBrief()
+                    lastActivityAtMs = SystemClock.elapsedRealtime()
+                    when (val intent = WakeWordMatcher.resolveIntent(outcome.text)) {
+                        WakeWordMatcher.SpokenIntent.Ignore -> Unit
+                        WakeWordMatcher.SpokenIntent.WakeOnly -> {
+                            withContext(Dispatchers.Main) {
+                                controls?.announce(getString(R.string.listening))
+                                MainActivity.update(getString(R.string.listening))
                             }
                         }
-                        WakeWordMatcher.Match.None -> Unit
+                        WakeWordMatcher.SpokenIntent.StopCurrentTask -> {
+                            if (activeTaskJob?.isActive == true) {
+                                killSwitch.trigger()
+                                events.trySend(CoordinatorEvent.StopCurrentTask)
+                            }
+                        }
+                        WakeWordMatcher.SpokenIntent.EndSession -> {
+                            main.post { end("Stopped") }
+                            return
+                        }
+                        is WakeWordMatcher.SpokenIntent.RunTask -> {
+                            killSwitch.trigger()
+                            withContext(Dispatchers.Main) {
+                                controls?.dismissGreeting()
+                                controls?.announce(intent.task)
+                            }
+                            events.trySend(CoordinatorEvent.RunTask(intent.task))
+                        }
                     }
                 }
                 is VoiceInputManager.VoiceOutcome.Failure -> {
                     if (outcome.recognizerMissing ||
                         outcome.errorCode == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
                     ) {
-                        withContext(Dispatchers.Main) {
-                            controls?.setIslandState(DynamicIslandView.State.NOT_LISTENING, outcome.reason)
-                        }
-                        // Stay in tap-to-listen Standby instead of killing the session.
-                        while (!manualListenRequested && !ending && active === this) {
-                            delay(400L)
-                        }
-                        continue
+                        main.post { end(outcome.reason) }
+                        return
                     }
                     val silence = outcome.errorCode == SpeechRecognizer.ERROR_NO_MATCH ||
-                        outcome.errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                        outcome.errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                        outcome.errorCode == -1
                     if (silence) {
-                        if (wakePopped) showNotListeningBrief()
                         consecutiveErrors = 0
-                        delay(260L)
+                        delay(150L)
                     } else {
                         consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(4)
-                        val backoff = (350L shl consecutiveErrors).coerceAtMost(4_000L)
-                        delay(backoff)
+                        delay((280L shl consecutiveErrors).coerceAtMost(3_200L))
                     }
                 }
                 null -> break
@@ -387,146 +388,237 @@ class SkydiveForeground : Service() {
         }
     }
 
-    private suspend fun showNotListeningBrief() {
-        withContext(Dispatchers.Main) {
-            controls?.setIslandState(DynamicIslandView.State.NOT_LISTENING)
-        }
-        delay(1_100L)
-    }
-
-    private suspend fun captureDirectCommand(): String? {
-        withContext(Dispatchers.Main) {
-            controls?.setIslandState(DynamicIslandView.State.LISTENING)
-            MainActivity.update(getString(R.string.listening))
-            ax.windowRootFeedback()
-        }
-        val outcome = voiceInput?.listenOnce(
-            preferOnDevice = false,
-            onRmsDb = { rms -> main.post { controls?.updateIslandAudio(rms) } },
-            onPartial = { partial ->
-                main.post { controls?.setIslandState(DynamicIslandView.State.LISTENING, partial) }
+    /**
+     * Passive AudioRecord listener used when idle while a podcast/music is playing so we never duck
+     * media with repeated SpeechRecognizer restarts. Returns true if media stopped or clear speech
+     * onset was detected.
+     */
+    @SuppressLint("MissingPermission")
+    private suspend fun awaitVoiceWhileMediaPlays(audioManager: AudioManager): Boolean =
+        withContext(Dispatchers.IO) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                while (currentCoroutineContext().isActive && !ending && audioManager.isMusicActive) {
+                    delay(400L)
+                }
+                return@withContext !ending
             }
-        )
-        return when (outcome) {
-            is VoiceInputManager.VoiceOutcome.Transcript -> outcome.text
-            else -> null
+
+            val rate = 16_000
+            val minBuf = AudioRecord.getMinBufferSize(
+                rate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuf <= 0) {
+                while (currentCoroutineContext().isActive && !ending && audioManager.isMusicActive) {
+                    delay(400L)
+                }
+                return@withContext !ending
+            }
+
+            val record = runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    rate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minBuf, rate / 2)
+                )
+            }.getOrNull()
+
+            if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
+                record?.release()
+                while (currentCoroutineContext().isActive && !ending && audioManager.isMusicActive) {
+                    delay(400L)
+                }
+                return@withContext !ending
+            }
+
+            val buf = ShortArray(rate / 25) // 40ms chunks
+            var baseline = 420.0
+            var hotFrames = 0
+            try {
+                record.startRecording()
+                while (currentCoroutineContext().isActive && !ending && active === this@SkydiveForeground) {
+                    if (!audioManager.isMusicActive) {
+                        return@withContext true
+                    }
+                    val read = record.read(buf, 0, buf.size)
+                    if (read <= 0) {
+                        delay(40L)
+                        continue
+                    }
+                    var peak = 0
+                    for (i in 0 until read) {
+                        val s = abs(buf[i].toInt())
+                        if (s > peak) peak = s
+                    }
+                    baseline = baseline * 0.95 + minOf(peak.toDouble(), baseline * 1.6) * 0.05
+                    val threshold = maxOf(950.0, baseline * 1.9)
+                    if (peak > threshold) {
+                        hotFrames++
+                        if (hotFrames >= 2) {
+                            return@withContext true
+                        }
+                    } else {
+                        hotFrames = 0
+                    }
+                }
+                false
+            } catch (_: Throwable) {
+                false
+            } finally {
+                runCatching { record.stop() }
+                runCatching { record.release() }
+            }
         }
-    }
 
     private suspend fun executeSingleTask(
         task: String,
         provider: inc.`fun`.joyride.agent.provider.AiProvider,
         safetyRequester: SafetyConfirmationRequester
     ) {
-        capturer?.setPaused(false)
-        killSwitch.reset()
+        try {
+            var effectiveTask = task
+            val quick = withContext(Dispatchers.Main) {
+                LocalFastPath.tryExecute(this@SkydiveForeground, ax, task)
+            }
+            when (quick) {
+                is LocalFastPath.ExecutionResult.Completed -> {
+                    lastActivityAtMs = SystemClock.elapsedRealtime()
+                    withContext(Dispatchers.Main) {
+                        controls?.dismissGreeting()
+                        controls?.announce(quick.summary)
+                        MainActivity.update(quick.summary)
+                    }
+                    return
+                }
+                is LocalFastPath.ExecutionResult.PreLaunched -> {
+                    effectiveTask = quick.remainingTask
+                    withContext(Dispatchers.Main) {
+                        controls?.dismissGreeting()
+                        controls?.announce("Opening ${quick.appLabel}")
+                        MainActivity.update(getString(R.string.working))
+                    }
+                    delay(200L)
+                }
+                null -> {
+                    val movedHome = withContext(Dispatchers.Main) {
+                        controls?.dismissGreeting()
+                        MainActivity.update(getString(R.string.working))
+                        observe()
+                        goHomeIfInSelf()
+                    }
+                    if (movedHome) delay(140L)
+                }
+            }
 
-        val movedHome = withContext(Dispatchers.Main) {
-            controls?.dismissGreeting()
-            controls?.setIslandState(DynamicIslandView.State.WORKING, task)
-            MainActivity.update(getString(R.string.working))
-            observe()
-            goHomeIfInSelf()
-        }
-        if (movedHome) delay(160L)
+            capturer?.setPaused(false)
 
-        val engine = AgentEngine(
-            provider = provider,
-            safetyGate = SafetyGate(safetyRequester, killSwitch),
-            maxSessionMs = MAX_TASK_MS
-        )
+            val engine = AgentEngine(
+                provider = provider,
+                safetyGate = SafetyGate(safetyRequester, killSwitch),
+                maxSessionMs = MAX_TASK_MS
+            )
 
-        val env = object : AgentEngine.Environment {
-            override suspend fun captureObservation(space: CoordinateSpace): AgentEngine.Observation? {
-                val cap = capturer ?: return null
-                val captured = cap.awaitFreshFrame(timeoutMs = 1_400L) ?: return null
-                frameCount++
-                val snap = withContext(Dispatchers.Main) {
-                    observe()
-                    val bounds = Rect(screen)
-                    AccessibilityTreeSnapshot.capture(
-                        ax = ax,
-                        screen = bounds,
-                        space = space,
-                        frameWidth = captured.frame.width,
-                        frameHeight = captured.frame.height
+            val env = object : AgentEngine.Environment {
+                override suspend fun captureObservation(space: CoordinateSpace): AgentEngine.Observation? {
+                    val cap = capturer ?: return null
+                    val captured = cap.awaitFreshFrame(timeoutMs = 1_400L) ?: return null
+                    frameCount++
+                    val snap = withContext(Dispatchers.Main) {
+                        observe()
+                        val bounds = Rect(screen)
+                        AccessibilityTreeSnapshot.capture(
+                            ax = ax,
+                            screen = bounds,
+                            space = space,
+                            frameWidth = captured.frame.width,
+                            frameHeight = captured.frame.height
+                        )
+                    }
+                    return AgentEngine.Observation(
+                        frame = captured.frame,
+                        grayThumb = captured.grayThumb,
+                        accessibilitySummary = snap.summaryText,
+                        screenWidth = screen.width(),
+                        screenHeight = screen.height()
                     )
                 }
-                return AgentEngine.Observation(
-                    frame = captured.frame,
-                    grayThumb = captured.grayThumb,
-                    accessibilitySummary = snap.summaryText,
-                    screenWidth = screen.width(),
-                    screenHeight = screen.height()
-                )
+
+                override suspend fun findNodeAt(screenX: Float, screenY: Float): ScreenNodeContext? =
+                    withContext(Dispatchers.Main) {
+                        AccessibilityTreeSnapshot.findNodeAt(ax, screenX, screenY)
+                    }
+
+                override suspend fun focusedNode(): ScreenNodeContext? =
+                    withContext(Dispatchers.Main) {
+                        val root = runCatching { ax.rootInActiveWindow }.getOrNull() ?: return@withContext null
+                        val focused = runCatching {
+                            root.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
+                        }.getOrNull() ?: return@withContext null
+                        AccessibilityTreeSnapshot.toContext(focused)
+                    }
+
+                override suspend fun executeCommand(
+                    command: AgentCommand,
+                    coordinateSpace: CoordinateSpace,
+                    frameWidth: Int,
+                    frameHeight: Int,
+                    screenWidth: Int,
+                    screenHeight: Int
+                ): Boolean = withContext(Dispatchers.Main) {
+                    dispatchCommand(command, coordinateSpace, frameWidth, frameHeight, screenWidth, screenHeight)
+                }
             }
 
-            override suspend fun findNodeAt(screenX: Float, screenY: Float): ScreenNodeContext? =
-                withContext(Dispatchers.Main) {
-                    AccessibilityTreeSnapshot.findNodeAt(ax, screenX, screenY)
-                }
+            var completionSummary: String? = null
+            var failureReason: String? = null
 
-            override suspend fun focusedNode(): ScreenNodeContext? =
-                withContext(Dispatchers.Main) {
-                    val root = runCatching { ax.rootInActiveWindow }.getOrNull() ?: return@withContext null
-                    val focused = runCatching {
-                        root.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
-                    }.getOrNull() ?: return@withContext null
-                    AccessibilityTreeSnapshot.toContext(focused)
-                }
+            engine.run(
+                task = effectiveTask,
+                env = env,
+                observer = object : AgentEngine.Observer {
+                    override fun onStatus(message: String) {
+                        main.post {
+                            controls?.announce(message)
+                            MainActivity.update(message)
+                        }
+                    }
 
-            override suspend fun executeCommand(
-                command: AgentCommand,
-                coordinateSpace: CoordinateSpace,
-                frameWidth: Int,
-                frameHeight: Int,
-                screenWidth: Int,
-                screenHeight: Int
-            ): Boolean = withContext(Dispatchers.Main) {
-                dispatchCommand(command, coordinateSpace, frameWidth, frameHeight, screenWidth, screenHeight)
-            }
-        }
+                    override fun onCompleted(summary: String) {
+                        completionSummary = summary
+                    }
 
-        var completionSummary: String? = null
-        var failureReason: String? = null
-
-        engine.run(
-            task = task,
-            env = env,
-            observer = object : AgentEngine.Observer {
-                override fun onStatus(message: String) {
-                    main.post {
-                        controls?.setIslandState(DynamicIslandView.State.WORKING, message)
-                        MainActivity.update(message)
+                    override fun onFailed(reason: String) {
+                        failureReason = reason
                     }
                 }
+            )
 
-                override fun onCompleted(summary: String) {
-                    completionSummary = summary
-                }
+            if (ending || active !== this || killSwitch.aborted) return
 
-                override fun onFailed(reason: String) {
-                    failureReason = reason
+            lastActivityAtMs = SystemClock.elapsedRealtime()
+            capturer?.setPaused(true)
+            withContext(Dispatchers.Main) {
+                target = null
+                controls?.targetChanged(false)
+                if (completionSummary != null) {
+                    val msg = completionSummary!!.trim()
+                    if (msg.isNotEmpty()) {
+                        controls?.announce(msg)
+                        MainActivity.update(msg)
+                    }
+                } else if (failureReason != null) {
+                    controls?.announce(failureReason!!)
+                    MainActivity.update(failureReason!!)
                 }
             }
-        )
-
-        if (ending || active !== this) return
-
-        capturer?.setPaused(true)
-        withContext(Dispatchers.Main) {
-            target = null
-            controls?.targetChanged(false)
-            if (completionSummary != null) {
-                val msg = completionSummary!!.ifBlank { getString(R.string.island_done) }
-                controls?.setIslandState(DynamicIslandView.State.DONE, msg)
-                MainActivity.update(msg)
-            } else if (failureReason != null) {
-                controls?.setIslandState(DynamicIslandView.State.NOT_LISTENING, failureReason)
-                MainActivity.update(failureReason)
-            }
+        } catch (c: CancellationException) {
+            throw c
+        } finally {
+            capturer?.setPaused(true)
         }
-        delay(1_600L)
     }
 
     private fun goHomeIfInSelf(): Boolean {
@@ -538,10 +630,6 @@ class SkydiveForeground : Service() {
         return false
     }
 
-    private fun SkydiveWindows.windowRootFeedback() {
-        controls?.performWakeHaptic()
-    }
-
     private suspend fun dispatchCommand(
         cmd: AgentCommand,
         space: CoordinateSpace,
@@ -550,7 +638,7 @@ class SkydiveForeground : Service() {
         screenW: Int,
         screenH: Int
     ): Boolean {
-        if (active !== this || ending) return false
+        if (active !== this || ending || killSwitch.aborted) return false
         observe()
         val g = gesture ?: return false
 
@@ -666,7 +754,10 @@ class SkydiveForeground : Service() {
         ending = true
         current.value = null
         killSwitch.trigger()
-        agentJob?.cancel()
+        events.close()
+        voiceLoopJob?.cancel()
+        coordinatorJob?.cancel()
+        activeTaskJob?.cancel()
         voiceInput?.cancel()
         ax.clearBinding()
         generation = -1L
